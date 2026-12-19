@@ -1,112 +1,115 @@
-"""Field engineer tracking and service monitoring starter app."""
+"""Streamlit manager dashboard for the Android GPS tracking backend."""
 
-from __future__ import annotations
-
-from datetime import date, datetime, timedelta
-from pathlib import Path
+from datetime import date
 
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
-from field_engineer import EngineerStore, FACTORY
-
+from api_client import request
 
 st.set_page_config(page_title="Field Operations", page_icon="🧭", layout="wide")
-DB_PATH = Path(__file__).with_name("field_ops.db")
-COLORS = ["#2563eb", "#16a34a", "#f97316", "#9333ea", "#dc2626", "#0891b2"]
-
-
-@st.cache_resource
-def store() -> EngineerStore:
-    return EngineerStore(DB_PATH)
-
-
-db = store()
 st.title("🧭 Field Operations")
-st.caption("Live engineer status, customer service activity, and journey history")
+st.caption("Live locations from the Android tracking service")
 
 with st.sidebar:
-    st.header("Field team")
-    mode = st.radio("View", ["Manager dashboard", "Engineer workflow", "Journey history"])
-    engineer_names = db.engineer_names()
+    page = st.radio("View", ["Live dashboard", "Journey history", "Engineer setup"])
 
-if mode == "Engineer workflow":
-    st.subheader("Engineer check-in")
-    name = st.selectbox("Engineer", engineer_names)
-    current = db.engineer(name)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Current status", current["status"])
-    c2.metric("Last known location", f'{current["lat"]:.4f}, {current["lon"]:.4f}')
-    c3.metric("Connectivity", current["connectivity"])
 
-    st.info("This starter accepts coordinates manually. A mobile GPS client is needed for automatic/background location updates.")
-    with st.form("activity_form"):
-        event = st.selectbox("Update", ["Start travel", "Reached customer", "Stop service", "Connectivity lost", "Connectivity restored", "Record GPS point"])
-        customer = st.text_input("Customer / destination", placeholder="Customer A")
-        left, right = st.columns(2)
-        lat = left.number_input("Latitude", min_value=-90.0, max_value=90.0, value=float(current["lat"]), format="%.6f")
-        lon = right.number_input("Longitude", min_value=-180.0, max_value=180.0, value=float(current["lon"]), format="%.6f")
-        submitted = st.form_submit_button("Save update", type="primary", use_container_width=True)
-    if submitted:
-        db.record_event(name, event, lat, lon, customer.strip())
-        st.success(f"{event} recorded for {name}.")
-        st.rerun()
-    st.subheader("Recent activity")
-    st.dataframe(db.events(engineer=name, limit=30), use_container_width=True, hide_index=True)
-
-elif mode == "Journey history":
-    st.subheader("Historical journeys")
-    a, b = st.columns(2)
-    name = a.selectbox("Engineer", engineer_names)
-    selected_date = b.date_input("Journey date", value=date.today())
-    history = db.events(engineer=name, day=selected_date)
-    if history.empty:
-        st.info("No activity recorded for this engineer and date yet.")
-    else:
-        st.dataframe(history, use_container_width=True, hide_index=True)
-        points = history.dropna(subset=["latitude", "longitude"])
-        if not points.empty:
-            st.map(points.rename(columns={"latitude": "lat", "longitude": "lon"})[["lat", "lon"]], size=80, color="#2563eb")
-            st.caption(f'{len(points)} recorded GPS points. Connect a routing/map provider for road-following route lines and distance calculations.')
-        st.download_button("Download journey CSV", history.to_csv(index=False), file_name=f"{name.replace(' ', '_')}_{selected_date}.csv", mime="text/csv")
-
-else:
-    st.subheader("Live team overview")
-    engineers = db.engineers()
-    online = sum(row["connectivity"] == "Online" for row in engineers)
-    servicing = sum(row["status"] == "Service in progress" for row in engineers)
-    travelling = sum(row["status"] == "Travelling" for row in engineers)
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Engineers", len(engineers))
-    k2.metric("Online", f"{online} / {len(engineers)}")
-    k3.metric("Travelling", travelling)
-    k4.metric("In service", servicing)
-
-    left, right = st.columns([1.55, 1])
+def live_dashboard() -> None:
+    try:
+        engineers = request("/v1/manager/engineers")
+    except Exception as exc:
+        st.error(f"Could not load the GPS backend: {exc}")
+        st.info("Configure FIELD_API_URL and MANAGER_API_TOKEN in Streamlit Cloud secrets. See README.md.")
+        return
+    online = sum(e["connectivity"] == "Online" for e in engineers)
+    travelling = sum(e["status"] == "Travelling" for e in engineers)
+    servicing = sum(e["status"] == "Service in progress" for e in engineers)
+    a, b, c, d = st.columns(4)
+    a.metric("Engineers", len(engineers))
+    b.metric("Online", f"{online} / {len(engineers)}")
+    c.metric("Travelling", travelling)
+    d.metric("In service", servicing)
+    left, right = st.columns([1.5, 1])
     with left:
-        st.markdown("#### Team map")
-        map_data = pd.DataFrame([{"name": e["name"], "lat": e["lat"], "lon": e["lon"], "status": e["status"], "color": COLORS[i]} for i, e in enumerate(engineers)])
-        layer = pdk.Layer("ScatterplotLayer", data=map_data, get_position="[lon, lat]", get_fill_color="color", get_radius=1500, pickable=True, auto_highlight=True)
-        view = pdk.ViewState(latitude=map_data.lat.mean(), longitude=map_data.lon.mean(), zoom=9, pitch=0)
-        st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view, tooltip={"text": "{name}\n{status}"}), use_container_width=True)
-        st.caption("Map markers use the last saved coordinates. A map tile/API provider is needed for a Google Maps style basemap.")
+        st.subheader("Latest GPS position")
+        located = [e for e in engineers if e["latitude"] is not None and e["longitude"] is not None]
+        if located:
+            points = pd.DataFrame([{"engineer": e["engineer"], "lat": e["latitude"], "lon": e["longitude"], "status": e["status"], "color": [37,99,235] if e["connectivity"] == "Online" else [220,38,38]} for e in located])
+            layer = pdk.Layer("ScatterplotLayer", data=points, get_position="[lon, lat]", get_fill_color="color", get_radius=70, radius_min_pixels=7, pickable=True)
+            view = pdk.ViewState(latitude=points.lat.mean(), longitude=points.lon.mean(), zoom=10)
+            st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view, tooltip={"text": "{engineer}\n{status}"}), use_container_width=True)
+        else:
+            st.info("No GPS points received yet. Install the Android app, configure its API URL and engineer token, and start a journey.")
     with right:
-        st.markdown("#### Engineer status")
-        for i, e in enumerate(engineers):
-            icon = "🔴" if e["connectivity"] == "Offline" else ("🟢" if e["status"] == "Service in progress" else "🔵")
+        st.subheader("Engineer status")
+        for e in engineers:
+            icon = "🟢" if e["connectivity"] == "Online" else "🔴"
             with st.container(border=True):
-                st.markdown(f"**{icon} {e['name']}** · {e['status']}")
-                st.caption(f"Customer: {e['customer'] or '—'}  ·  Connection: {e['connectivity']}")
+                st.markdown(f"**{icon} {e['engineer'].replace('_', ' ').title()}** · {e['status']}")
+                st.caption(f"Customer: {e['customer'] or '—'} · {e['connectivity']}")
+                if e["connectivity"] == "Offline" and e.get("offline_minutes") is not None:
+                    st.caption(f"Offline for about {e['offline_minutes']} min")
                 if e["last_seen"]:
-                    st.caption(f"Last update: {e['last_seen']}")
-    st.markdown("#### Latest notifications")
-    notifications = db.events(limit=10)
-    if notifications.empty:
-        st.caption("No notifications yet. Updates recorded by engineers will appear here.")
-    else:
-        for _, row in notifications.iterrows():
-            st.write(f"{row['timestamp']}  ·  **{row['engineer']}** — {row['event']}{(' · ' + row['customer']) if row['customer'] else ''}")
+                    heading = f" · heading {round(e['heading'])}°" if e["heading"] is not None else ""
+                    speed = f" · {round(e['speed'] * 3.6, 1)} km/h" if e["speed"] is not None else ""
+                    st.caption(f"Last GPS update: {e['last_seen']} UTC · accuracy {e['accuracy'] or '—'} m{heading}{speed}")
+                elif e["connectivity"] == "Offline":
+                    st.caption("No GPS updates received yet")
+    st.subheader("Latest activity")
+    try:
+        activity = request("/v1/manager/events", {"limit": 20})
+        ids = {row["id"] for row in activity}
+        seen = st.session_state.get("seen_event_ids")
+        if seen is not None:
+            for row in activity:
+                if row["id"] not in seen:
+                    st.toast(f"{row['engineer'].replace('_', ' ').title()}: {row['event']}", icon="🔔")
+        st.session_state["seen_event_ids"] = ids
+        st.dataframe(pd.DataFrame(activity), use_container_width=True, hide_index=True)
+    except Exception as exc:
+        st.warning(f"Could not load activity: {exc}")
 
-st.divider()
-st.caption("Prototype data is stored in a local SQLite file. Streamlit Cloud requires a shared production database and a mobile GPS client for multi-user live tracking.")
+
+if page == "Live dashboard":
+    @st.fragment(run_every="15s")
+    def refreshable_dashboard():
+        live_dashboard()
+    refreshable_dashboard()
+elif page == "Journey history":
+    one, two = st.columns(2)
+    name = one.selectbox("Engineer", [f"engineer_{i}" for i in range(1, 7)])
+    selected_day = two.date_input("Date", value=date.today())
+    try:
+        journey = request(f"/v1/manager/history/{name}", {"day": selected_day.isoformat()})
+        points = pd.DataFrame(journey["locations"])
+        events = pd.DataFrame(journey["events"])
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Recorded distance", f"{journey['distance_km']:.2f} km")
+        m2.metric("Travel time", f"{journey['travel_minutes']:.1f} min")
+        m3.metric("Service time", f"{journey['service_minutes']:.1f} min")
+        if not events.empty:
+            st.subheader("Events")
+            st.dataframe(events, use_container_width=True, hide_index=True)
+        if not points.empty:
+            st.subheader("GPS route")
+            route = points.rename(columns={"latitude": "lat", "longitude": "lon"})
+            layers = []
+            if len(route) > 1:
+                path = [[float(row.longitude), float(row.latitude)] for row in points.itertuples()]
+                layers.append(pdk.Layer("PathLayer", data=[{"path": path}], get_path="path", get_color=[37, 99, 235], width_scale=10, width_min_pixels=3))
+            layers.append(pdk.Layer("ScatterplotLayer", data=route, get_position="[lon, lat]", get_fill_color=[220, 38, 38], get_radius=35, radius_min_pixels=3, pickable=True))
+            view = pdk.ViewState(latitude=route.lat.mean(), longitude=route.lon.mean(), zoom=12)
+            st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view, tooltip={"text": "GPS point"}), use_container_width=True)
+            st.dataframe(points, use_container_width=True, hide_index=True)
+            st.download_button("Download GPS points CSV", points.to_csv(index=False), file_name=f"{name}_{selected_day}_gps.csv", mime="text/csv")
+        if events.empty and points.empty:
+            st.info("No data recorded for this engineer on this date.")
+    except Exception as exc:
+        st.error(f"Could not load journey history: {exc}")
+elif page == "Engineer setup":
+    st.subheader("Install the Android tracker")
+    st.markdown("Each engineer needs the Android app installed, their individual engineer ID and token configured, and location permission granted. Start the journey from inside the app so Android can run the location foreground service while the screen is locked.")
+    st.code("engineer_1 … engineer_6")
+    st.warning("Keep this dashboard private. Never put an engineer token in the manager app or commit tokens into source control.")

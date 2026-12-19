@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: field-operations-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: FIELD_DB
+        value: /var/data/field_ops_api.db
+      - key: ENGINEER_TOKENS
+        sync: false
+      - key: MANAGER_API_TOKEN
+        sync: false
+    disk:
+      name: field-operations-data
+      mountPath: /var/data
+      sizeGB: 1
